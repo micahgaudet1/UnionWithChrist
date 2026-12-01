@@ -143,6 +143,55 @@ class BlackIceTests(unittest.TestCase):
         self.assertIsNone(ra.assess_recent_weather("Home", [_obs("Clear", -10)], -5))
 
 
+class ScheduleTests(unittest.TestCase):
+    """Descriptions copied from real 511WI events (Dec 2026)."""
+    TUE_1123 = ra.datetime(2026, 12, 1, 11, 23, tzinfo=ra.CENTRAL)
+
+    def _active(self, desc, t0, hours=1.5):
+        return ra.event_active(desc, None, None, t0, t0 + ra.timedelta(hours=hours))
+
+    def test_daytime_window_today_active(self):
+        d = "Ramp Full Closure on I-94 EB at ON RAMP FOR MOORLAND RD NB. Daily from 12/01/2026 to 12/01/2026, 09:00 AM - 02:00 PM, T"
+        self.assertTrue(self._active(d, self.TUE_1123))
+
+    def test_window_on_other_day_inactive(self):
+        d = "Ramp Full Closure on I-94 WB at ON RAMP FROM WIS 100. Daily from 12/03/2026 to 12/03/2026, 09:00 AM - 02:00 PM, Th"
+        self.assertFalse(self._active(d, self.TUE_1123))
+
+    def test_overnight_window(self):
+        d = ("System Interchange Full Closure on I-41 NB. Daily from 12/03/2026 to 12/04/2026, "
+             "10:00 PM - 05:00 AM, Th, F. Detour: NB I-41/45 EXIT")
+        thu_11pm = ra.datetime(2026, 12, 3, 23, 0, tzinfo=ra.CENTRAL)
+        fri_3am = ra.datetime(2026, 12, 4, 3, 0, tzinfo=ra.CENTRAL)
+        thu_noon = ra.datetime(2026, 12, 3, 12, 0, tzinfo=ra.CENTRAL)
+        self.assertTrue(self._active(d, thu_11pm))
+        self.assertTrue(self._active(d, fri_3am))
+        self.assertFalse(self._active(d, thu_noon))
+
+    def test_no_schedule_means_active(self):
+        self.assertTrue(self._active("Crash on I-94 EB, all lanes closed.", self.TUE_1123))
+
+    def test_ramp_closure_is_caution_not_bad(self):
+        ev = {"ID": 1, "RoadwayName": "I-94", "Latitude": 43.0301, "Longitude": -88.15,
+              "EventType": "closures", "EventSubType": "roadwork", "IsFullClosure": True,
+              "Description": "Roadwork - Ramp Full Closure on I-94 EB at ON RAMP FOR MOORLAND RD NB.",
+              "EncodedPolyline": None}
+        rep = ra.Report(O, D, ROUTE)
+        with mock.patch.object(ra, "get_json", return_value=[ev]):
+            ra.check_511_events(CORR, ROUTE, rep, "fake")
+        self.assertEqual(rep.verdict, "CAUTION")
+
+    def test_shoulder_stall_is_heads_up(self):
+        ev = {"ID": 2, "RoadwayName": "I-94", "Latitude": 43.0301, "Longitude": -88.15,
+              "EventType": "accidentsAndIncidents", "EventSubType": "disabled vehicle", "IsFullClosure": False,
+              "Description": "I-94 West at Moorland Rd North. The right shoulder is blocked due to a disabled vehicle.",
+              "EncodedPolyline": None}
+        rep = ra.Report(O, D, ROUTE)
+        with mock.patch.object(ra, "get_json", return_value=[ev]):
+            ra.check_511_events(CORR, ROUTE, rep, "fake")
+        self.assertEqual(rep.verdict, "GOOD")
+
+
 class DepartTests(unittest.TestCase):
     NOW = ra.datetime(2026, 11, 28, 19, 40, tzinfo=ra.CENTRAL)  # Saturday 7:40pm
 

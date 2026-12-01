@@ -494,13 +494,59 @@ def _road_match(event_roads: set, route_roads: set):
     return bool(event_roads & route_roads)
 
 
+_DAY_CODES = {"m": 0, "mon": 0, "t": 1, "tu": 1, "tue": 1, "w": 2, "wed": 2, "th": 3, "thu": 3,
+              "f": 4, "fri": 4, "sa": 5, "sat": 5, "su": 6, "sun": 6}
+_DAILY_RE = re.compile(
+    r"daily from (\d{1,2}/\d{1,2}/\d{4}) to (\d{1,2}/\d{1,2}/\d{4}),\s*(\d{1,2}:\d\d\s*[ap]m)\s*-\s*"
+    r"(\d{1,2}:\d\d\s*[ap]m)(?:,\s*([a-z ,]+?))?(?:\.|$| detour)", re.I)
+
+
+def event_active(desc: str, start_ts, end_ts, t0: datetime, t1: datetime) -> bool:
+    """Is a 511 event in effect at any point between t0 and t1 (departure .. arrival)?
+
+    Uses the StartDate/PlannedEndDate (unix seconds) and, when the description has a
+    "Daily from M/D/Y to M/D/Y, 9:00 AM - 2:00 PM, Th, F" schedule, the daily window.
+    """
+    try:
+        if start_ts and datetime.fromtimestamp(int(start_ts), timezone.utc) > t1:
+            return False
+        if end_ts and datetime.fromtimestamp(int(end_ts), timezone.utc) < t0:
+            return False
+    except (TypeError, ValueError, OSError):
+        pass
+    m = _DAILY_RE.search(desc or "")
+    if not m:
+        return True
+    d_from = datetime.strptime(m[1], "%m/%d/%Y").date()
+    d_to = datetime.strptime(m[2], "%m/%d/%Y").date()
+    s_t = datetime.strptime(m[3].upper().replace(" ", ""), "%I:%M%p").time()
+    e_t = datetime.strptime(m[4].upper().replace(" ", ""), "%I:%M%p").time()
+    days = None
+    if m[5]:
+        codes = [c.strip().lower() for c in m[5].split(",") if c.strip()]
+        days = {_DAY_CODES[c] for c in codes if c in _DAY_CODES} or None
+    a, b = t0.astimezone(CENTRAL), t1.astimezone(CENTRAL)
+    d = a.date() - timedelta(days=1)
+    while d <= b.date():
+        if d_from <= d <= d_to and (days is None or d.weekday() in days):
+            ws = datetime.combine(d, s_t, CENTRAL)
+            we = datetime.combine(d, e_t, CENTRAL)
+            if we <= ws:
+                we += timedelta(days=1)  # overnight window
+            if ws <= b and we >= a:
+                return True
+        d += timedelta(days=1)
+    return False
+
+
 def check_wzdx(corr: Corridor, route: Route, rep: Report):
     try:
         d = get_json("https://511wi.gov/api/wzdx", timeout=60)
     except RuntimeError as e:
         rep.notes.append(f"511WI work zones: {e}")
         return
-    now = datetime.now(timezone.utc)
+    t0 = rep.start.astimezone(timezone.utc)
+    t1 = t0 + timedelta(minutes=(route.minutes or 60) + 30)
     for f in d.get("features", []):
         p = f["properties"]
         try:
@@ -508,8 +554,10 @@ def check_wzdx(corr: Corridor, route: Route, rep: Report):
             end = datetime.fromisoformat(p["end_date"])
         except (KeyError, ValueError, TypeError):
             continue
-        if not (start <= now <= end):
+        if start > t1 or end < t0:
             continue
+        if not event_active((p.get("core_details") or {}).get("description") or "", None, None, t0, t1):
+            continue  # daily schedule says it's not in effect during the drive
         impact = p.get("vehicle_impact") or ""
         if impact not in ("all-lanes-closed", "some-lanes-closed", "flagging", "temporary-traffic-signal"):
             continue
@@ -525,9 +573,9 @@ def check_wzdx(corr: Corridor, route: Route, rep: Report):
         roads = set().union(*(road_keys(r) for r in core.get("road_names", []))) if core.get("road_names") else set()
         on_route = dist <= ON_ROUTE_KM and _road_match(roads, route.roads)
         desc = core.get("description") or ""
-        is_ramp = "RAMP" in desc.upper()
+        is_ramp = any(w in desc.upper() for w in ("RAMP", "INTERCHANGE"))
         if impact == "all-lanes-closed":
-            title = "Ramp closed" if is_ramp else "Road closed"
+            title = "Ramp/interchange closed" if is_ramp else "Road closed"
         else:
             title = {"some-lanes-closed": "Lane closure", "flagging": "Flagging crew",
                      "temporary-traffic-signal": "Temporary signal"}[impact]
@@ -555,7 +603,12 @@ def check_511_events(corr: Corridor, route: Route, rep: Report, key: str):
     except RuntimeError as e:
         rep.notes.append(f"511WI events: {e}")
         return
+    t0 = rep.start
+    t1 = t0 + timedelta(minutes=(route.minutes or 60) + 30)
     for e in events or []:
+        desc = e.get("Description") or ""
+        if not event_active(desc, e.get("StartDate"), e.get("PlannedEndDate"), t0, t1):
+            continue  # scheduled for another day/time
         pts = [(e.get("Latitude"), e.get("Longitude")), (e.get("LatitudeSecondary"), e.get("LongitudeSecondary"))]
         pts = [p for p in pts if p[0] and p[1]]
         if e.get("EncodedPolyline"):
@@ -568,12 +621,21 @@ def check_511_events(corr: Corridor, route: Route, rep: Report, key: str):
         on_route = dist <= ON_ROUTE_KM and _road_match(road_keys(e.get("RoadwayName")), route.roads)
         etype = e.get("EventType") or ""
         full = bool(e.get("IsFullClosure"))
+        low = desc.lower()
+        is_ramp = any(w in low for w in ("ramp", "interchange", "exit to", "entrance"))
         if etype == "roadwork" and not full:
             continue  # covered by WZDx
-        if full and on_route:
+        if full and on_route and is_ramp:
+            level, title = "CAUTION", "Ramp/interchange closed on your route - check detour"
+        elif full and on_route:
             level, title = "BAD", "Road CLOSED on your route"
         elif etype == "accidentsAndIncidents" and on_route:
-            level, title = "CAUTION", "Crash/incident on your route"
+            serious = any(w in low for w in ("crash", "accident", "jackknif", "rollover", "all lanes",
+                                             "lanes closed", "lane closed", "lane is closed", "lanes blocked",
+                                             "lane blocked", "spill", "fire"))
+            shoulder_only = "shoulder" in low and not serious
+            level = "GOOD" if shoulder_only else "CAUTION"
+            title = "Stalled vehicle on shoulder" if shoulder_only else "Incident on your route"
         elif full:
             level, title = "GOOD", "Road closed nearby"
         elif on_route:
@@ -606,7 +668,7 @@ def check_winter_roads(corr: Corridor, route: Route, rep: Report, key: str):
         level = WINTER_LEVEL.get(cond.lower())
         if not level:
             surf = surface.lower()
-            if any(w in surf for w in ("ice", "icy", "snow", "slush", "slippery", "covered")):
+            if any(w in surf for w in ("ice", "icy", "snow", "slush", "slippery", "covered", "near freezing")):
                 level = "CAUTION"
         if not level:
             continue
