@@ -824,6 +824,86 @@ def format_sms(rep: Report, limit: int = 600) -> str:
     return msg if len(msg) <= limit else msg[: limit - 3] + "..."
 
 
+# ---- Varied wording -------------------------------------------------------
+# Carrier email-to-text filters flag identical automated messages, so each
+# text can be phrased differently while carrying exactly the same facts.
+
+_V_WORD = {
+    "GOOD": ["GOOD", "GOOD - roads look fine", "GOOD to go", "GOOD, all clear"],
+    "CAUTION": ["CAUTION", "CAUTION - take care", "CAUTION, drive carefully", "use CAUTION"],
+    "BAD": ["BAD", "BAD - hazardous", "BAD, risky drive", "BAD conditions"],
+}
+_V_HEAD = [
+    "Roads {o}->{d}{w}: {v}.",
+    "{o} to {d}{w}: {v}.",
+    "Trip {o} -> {d}{w} is {v}.",
+    "Road check {o} to {d}{w}: {v}.",
+    "Your drive {o}->{d}{w}: {v}.",
+]
+_V_ROUTE = ["Via {r}.", "Route: {r}.", "Taking {r}.", "Using {r}."]
+_V_CLEAR = ["No weather alerts or closures on route.", "Nothing flagged on the route.",
+            "No alerts, crashes or closures found.", "Route is clear of alerts and closures."]
+_V_WX = ["Wx: ", "Weather: ", "Conditions: ", "Forecast: "]
+_V_TIP = {
+    "BAD": ["Tip: leave much earlier, delay, or skip this trip if you can.",
+            "Consider delaying, leaving much earlier, or skipping the trip.",
+            "If you can, wait it out or leave a lot earlier."],
+    "CAUTION": ["Tip: allow extra time and drive slower.", "Give yourself extra time and slow down.",
+                "Leave a little early and take it slow."],
+}
+_V_BULLET = ["- ", "* ", "> "]
+_V_STAMP = ["(checked {t})", "[as of {t}]", "- checked {t}", "(updated {t})"]
+_V_SUBJ = {"normal": ["Road check", "Drive update", "Road report", "Trip conditions", "Roads update"],
+           "early": ["Road check - heads up", "Heads up: roads", "Early road alert", "Road heads-up"]}
+_V_EARLY = ["Early check - conditions dicey for your {t} drive:", "Heads up for your {t} drive:",
+            "Checked early - your {t} drive looks dicey:", "Early warning for the {t} drive:"]
+
+
+def format_sms_variant(rep: Report, rng, early: bool = False, limit: int = 600):
+    """Same facts as format_sms, randomly phrased. Returns (subject, body)."""
+    o, d = rep.origin.label.split(",")[0], rep.dest.label.split(",")[0]
+    when = ""
+    if rep.depart and abs((rep.depart - rep.checked_at).total_seconds()) > 45 * 60:
+        when = " " + rep.depart.strftime("%a %-I:%M%p").replace(":00", "")
+    head = rng.choice(_V_HEAD).format(o=o, d=d, w=when, v=rng.choice(_V_WORD[rep.verdict]))
+    r = rep.route
+    if r and r.road_labels:
+        head += " " + rng.choice(_V_ROUTE).format(r=", ".join(r.road_labels[:4]))
+    parts = []
+    if early:
+        t = (rep.depart or rep.checked_at).strftime("%-I:%M%p").replace(":00", "").lower()
+        if rep.verdict == "GOOD":  # was dicey at the first check, improved since
+            parts.append(rng.choice(["Early check update for your {t} drive - it has improved:",
+                                     "Good news for the {t} drive - conditions improved:",
+                                     "Re-checked your {t} drive, looking better:"]).format(t=t))
+        else:
+            parts.append(rng.choice(_V_EARLY).format(t=t))
+    parts.append(head)
+    bullet = rng.choice(_V_BULLET)
+    for f in _sorted([f for f in rep.findings if f.level != "GOOD"])[:4]:
+        parts.append(bullet + f.short())
+    if rep.verdict in _V_TIP:
+        parts.append(rng.choice(_V_TIP[rep.verdict]))
+    if rep.verdict == "GOOD":
+        parts.append(rng.choice(_V_CLEAR))
+        fcs = [n.replace("Forecast ", "") for n in rep.notes if n.startswith("Forecast")]
+        if fcs:
+            parts.append(rng.choice(_V_WX) + " | ".join(fcs))
+    work = [f for f in rep.findings if f.level == "GOOD" and f.where == "on route"]
+    if work:
+        names = ", ".join(sorted({f.title.split(': ')[-1] for f in work}))[:120]
+        parts.append(rng.choice([f"{len(work)} work zone(s) on route: {names}",
+                                 f"Work zones ahead: {names}", f"Construction on route: {names}"]))
+    if not _wi511_key():
+        parts.append("(511 snow/ice data off - no key)")
+    stamp = rep.checked_at.strftime("%-I:%M%p").lower()
+    parts.append(rng.choice(_V_STAMP).format(t=stamp))
+    body = "\n".join(parts)
+    if len(body) > limit:
+        body = body[: limit - 3] + "..."
+    return rng.choice(_V_SUBJ["early" if early else "normal"]), body
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Check if a Wisconsin drive is safe right now.")
     ap.add_argument("origin", help="start: address, place name, shortcut (waukesha, racine, fox lake) or 'lat,lon'")
@@ -839,11 +919,28 @@ def main(argv=None):
                          "Forecast and alerts are judged for that time instead of now")
     ap.add_argument("--only-if-bad", action="store_true",
                     help="print nothing when the verdict is GOOD (for early-warning texts)")
+    ap.add_argument("--variants", type=int, metavar="N",
+                    help="print N differently-worded texts (same facts), each as "
+                         "'===VARIANT k===' / 'SUBJECT: ...' / body; one per recipient")
+    ap.add_argument("--early", action="store_true",
+                    help="with --variants: add a varied 'early check, conditions dicey' opener")
     args = ap.parse_args(argv)
 
     rep = run_check(args.origin, args.destination, args.hours, args.via, parse_depart(args.depart))
     if args.only_if_bad and rep.verdict == "GOOD":
         return 0
+    if args.variants:
+        import random
+        rng = random.Random()
+        seen = set()
+        for k in range(1, args.variants + 1):
+            for _ in range(20):  # make each recipient's text different
+                subj, body = format_sms_variant(rep, rng, early=args.early)
+                if body not in seen:
+                    break
+            seen.add(body)
+            print(f"===VARIANT {k}===\nSUBJECT: {subj}\n{body}")
+        return {"GOOD": 0, "CAUTION": 1, "BAD": 2}[rep.verdict]
     if args.json:
         print(json.dumps({
             "verdict": rep.verdict, "origin": rep.origin.__dict__, "destination": rep.dest.__dict__,

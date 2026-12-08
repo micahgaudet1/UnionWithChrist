@@ -192,6 +192,37 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(rep.verdict, "GOOD")
 
 
+class VariantTests(unittest.TestCase):
+    def _rep(self):
+        rep = ra.Report(O, D, ROUTE)
+        rep.findings.append(ra.Finding("CAUTION", "Forecast", "Rain likely - wet roads near Home", "", "forecast"))
+        rep.findings.append(ra.Finding("BAD", "NWS", "Dense Fog Advisory until Sun 9AM", "", "on route"))
+        return rep
+
+    def test_same_facts_every_time(self):
+        import random
+        rep = self._rep()
+        for seed in range(30):
+            subj, body = ra.format_sms_variant(rep, random.Random(seed))
+            self.assertIn("BAD", body)
+            self.assertIn("Dense Fog Advisory", body)
+            self.assertIn("Rain likely", body)
+            self.assertIn("I-94", body)
+            self.assertTrue(subj)
+
+    def test_wording_varies(self):
+        import random
+        rep = self._rep()
+        bodies = {ra.format_sms_variant(rep, random.Random(s))[1] for s in range(10)}
+        self.assertGreater(len(bodies), 5)
+
+    def test_early_opener(self):
+        import random
+        subj, body = ra.format_sms_variant(self._rep(), random.Random(1), early=True)
+        first = body.splitlines()[0].lower()
+        self.assertTrue("early" in first or "heads up" in first)
+
+
 class DepartTests(unittest.TestCase):
     NOW = ra.datetime(2026, 11, 28, 19, 40, tzinfo=ra.CENTRAL)  # Saturday 7:40pm
 
